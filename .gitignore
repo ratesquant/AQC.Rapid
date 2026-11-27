@@ -1,0 +1,16 @@
+# Build output
+**/bin/
+**/obj/
+/publish/
+
+# IDE and local publish settings
+.vs/
+*.csproj.user
+*.pubxml.user
+Properties/PublishProfiles/
+
+# Local Wrangler state
+cloudflare/.wrangler/
+
+# Retired transport experiment
+prototypes/WebRTCmeTransportProbe/

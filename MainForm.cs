@@ -24,6 +24,7 @@ namespace ACQ.Rapid
         public MainForm()
         {
             InitializeComponent();
+            InitializeToolbarIcons();
             InitializeFileList();
             richTextBox_log.ReadOnly = true;
             richTextBox1.ReadOnly = true;
@@ -31,6 +32,55 @@ namespace ACQ.Rapid
             button_sendChat.Enabled = false;
             toolStripStatusLabel1.Text = "Not connected";
             Shown += (sender, args) => LogActivity("Application started.");
+        }
+
+        private void InitializeToolbarIcons()
+        {
+            toolStripButton1.Image = CreateToolbarIcon("connect");
+            toolStripButton_join.Image = CreateToolbarIcon("join");
+            toolStripButton_copyLog.Image = CreateToolbarIcon("copy");
+
+            toolStripButton1.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+            toolStripButton_join.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+            toolStripButton_copyLog.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+        }
+
+        private static Bitmap CreateToolbarIcon(string action)
+        {
+            var image = new Bitmap(16, 16);
+            using (var graphics = Graphics.FromImage(image))
+            using (var pen = new Pen(Color.FromArgb(37, 99, 235), 1.6f))
+            using (var brush = new SolidBrush(Color.FromArgb(37, 99, 235)))
+            {
+                graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+
+                if (action == "connect")
+                {
+                    graphics.DrawLine(pen, 5, 8, 7, 8);
+                    graphics.DrawLine(pen, 9, 8, 11, 8);
+                    graphics.FillEllipse(brush, 1, 6, 4, 4);
+                    graphics.FillEllipse(brush, 6, 6, 4, 4);
+                    graphics.FillEllipse(brush, 11, 6, 4, 4);
+                }
+                else if (action == "join")
+                {
+                    graphics.DrawLine(pen, 2, 8, 11, 8);
+                    graphics.DrawLine(pen, 8, 5, 11, 8);
+                    graphics.DrawLine(pen, 8, 11, 11, 8);
+                    graphics.DrawLine(pen, 12, 3, 12, 13);
+                    graphics.DrawLine(pen, 12, 3, 15, 3);
+                    graphics.DrawLine(pen, 12, 13, 15, 13);
+                }
+                else
+                {
+                    graphics.DrawRectangle(pen, 5, 2, 9, 11);
+                    graphics.DrawRectangle(pen, 2, 5, 9, 10);
+                    graphics.DrawLine(pen, 4, 8, 8, 8);
+                    graphics.DrawLine(pen, 4, 10, 8, 10);
+                }
+            }
+
+            return image;
         }
 
         private async void createPairing_Click(object sender, EventArgs e)
@@ -191,6 +241,8 @@ namespace ACQ.Rapid
             session.Faulted += ChatSessionFaulted;
             session.IncomingFileOffered += IncomingFileOffered;
             session.FileTransferProgressChanged += FileTransferProgressChanged;
+            session.PerformanceDiagnostic += PerformanceDiagnosticReceived;
+            session.SetPerformanceLogging(toolStripButton_performance.Checked);
 
             if (isOfferer)
             {
@@ -454,6 +506,47 @@ namespace ACQ.Rapid
             SetStatus(message);
         }
 
+        private void PerformanceDiagnosticReceived(string message)
+        {
+            LogActivity("PERF " + message);
+        }
+
+        private void performanceLogging_Click(object sender, EventArgs e)
+        {
+            var enabled = toolStripButton_performance.Checked;
+            toolStripButton_performance.Text = enabled ? "Perf: On" : "Perf: Off";
+            if (_chatSession != null)
+            {
+                _chatSession.SetPerformanceLogging(enabled);
+            }
+
+            LogActivity(enabled
+                ? "Detailed performance logging enabled; transfer stage timings are collected in memory."
+                : "Detailed performance logging disabled.");
+        }
+
+        private void copyLog_Click(object sender, EventArgs e)
+        {
+            var logText = richTextBox_log.Text;
+            if (string.IsNullOrEmpty(logText))
+            {
+                SetStatus("There is no activity log to copy yet.");
+                return;
+            }
+
+            try
+            {
+                Clipboard.SetText(logText);
+                SetStatus("Activity log copied to the clipboard.");
+            }
+            catch (Exception exception) when (exception is System.Runtime.InteropServices.ExternalException ||
+                exception is System.Threading.ThreadStateException || exception is InvalidOperationException)
+            {
+                LogActivity("Could not copy the activity log (" + exception.GetType().Name + "): " + exception.Message);
+                MessageBox.Show(this, exception.Message, "Could not copy log", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         private void ChatSessionFaulted(Exception exception)
         {
             LogActivity("WebRTC/chat error (" + exception.GetType().Name + ").");
@@ -544,6 +637,7 @@ namespace ACQ.Rapid
             session.Faulted -= ChatSessionFaulted;
             session.IncomingFileOffered -= IncomingFileOffered;
             session.FileTransferProgressChanged -= FileTransferProgressChanged;
+            session.PerformanceDiagnostic -= PerformanceDiagnosticReceived;
             ChatAvailabilityChanged(false);
         }
 
@@ -647,6 +741,9 @@ namespace ACQ.Rapid
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             DisposePairingClient();
+            toolStripButton1.Image.Dispose();
+            toolStripButton_join.Image.Dispose();
+            toolStripButton_copyLog.Image.Dispose();
             base.OnFormClosed(e);
         }
     }

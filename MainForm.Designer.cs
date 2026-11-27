@@ -266,7 +266,7 @@ namespace ACQ.Rapid
             Controls.Add(toolStrip1);
             Margin = new System.Windows.Forms.Padding(4, 3, 4, 3);
             Name = "MainForm";
-            Text = "ACQ.Rapid";
+            Text = "ACQ.Rapid 1.0";
             toolStrip1.ResumeLayout(false);
             toolStrip1.PerformLayout();
             statusStrip1.ResumeLayout(false);

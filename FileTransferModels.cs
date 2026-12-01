@@ -47,7 +47,7 @@ namespace ACQ.Rapid
 
     internal sealed class FileTransferProgressEventArgs : EventArgs
     {
-        public FileTransferProgressEventArgs(string transferId, string fileName, bool isUpload, long transferredBytes, long totalBytes, double bytesPerSecond, string status, string localPath)
+        public FileTransferProgressEventArgs(string transferId, string fileName, bool isUpload, long transferredBytes, long totalBytes, double bytesPerSecond, TimeSpan activeElapsed, string status, string localPath)
         {
             TransferId = transferId;
             FileName = fileName;
@@ -55,6 +55,7 @@ namespace ACQ.Rapid
             TransferredBytes = transferredBytes;
             TotalBytes = totalBytes;
             BytesPerSecond = bytesPerSecond;
+            ActiveElapsed = activeElapsed;
             Status = status;
             LocalPath = localPath;
         }
@@ -65,6 +66,7 @@ namespace ACQ.Rapid
         public long TransferredBytes { get; private set; }
         public long TotalBytes { get; private set; }
         public double BytesPerSecond { get; private set; }
+        public TimeSpan ActiveElapsed { get; private set; }
         public string Status { get; private set; }
         public string LocalPath { get; private set; }
     }

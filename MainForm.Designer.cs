@@ -29,11 +29,18 @@ namespace ACQ.Rapid
         /// </summary>
         private void InitializeComponent()
         {
+            System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(MainForm));
             toolStrip1 = new System.Windows.Forms.ToolStrip();
             toolStripButton1 = new System.Windows.Forms.ToolStripButton();
             toolStripButton_join = new System.Windows.Forms.ToolStripButton();
+            toolStripSeparator1 = new System.Windows.Forms.ToolStripSeparator();
             toolStripButton_performance = new System.Windows.Forms.ToolStripButton();
             toolStripButton_copyLog = new System.Windows.Forms.ToolStripButton();
+            toolStripSeparator2 = new System.Windows.Forms.ToolStripSeparator();
+            toolStripLabel1 = new System.Windows.Forms.ToolStripLabel();
+            toolStripComboBox1 = new System.Windows.Forms.ToolStripComboBox();
+            toolStripSeparator3 = new System.Windows.Forms.ToolStripSeparator();
+            toolStripButton_pause = new System.Windows.Forms.ToolStripButton();
             statusStrip1 = new System.Windows.Forms.StatusStrip();
             toolStripStatusLabel1 = new System.Windows.Forms.ToolStripStatusLabel();
             listView_files = new System.Windows.Forms.ListView();
@@ -59,7 +66,7 @@ namespace ACQ.Rapid
             // 
             // toolStrip1
             // 
-            toolStrip1.Items.AddRange(new System.Windows.Forms.ToolStripItem[] { toolStripButton1, toolStripButton_join, toolStripButton_performance, toolStripButton_copyLog });
+            toolStrip1.Items.AddRange(new System.Windows.Forms.ToolStripItem[] { toolStripButton1, toolStripButton_join, toolStripSeparator1, toolStripButton_performance, toolStripButton_copyLog, toolStripSeparator2, toolStripLabel1, toolStripComboBox1, toolStripSeparator3, toolStripButton_pause });
             toolStrip1.Location = new System.Drawing.Point(0, 0);
             toolStrip1.Name = "toolStrip1";
             toolStrip1.Size = new System.Drawing.Size(854, 25);
@@ -84,6 +91,11 @@ namespace ACQ.Rapid
             toolStripButton_join.ToolTipText = "Join using a pairing code";
             toolStripButton_join.Click += joinPairing_Click;
             // 
+            // toolStripSeparator1
+            // 
+            toolStripSeparator1.Name = "toolStripSeparator1";
+            toolStripSeparator1.Size = new System.Drawing.Size(6, 25);
+            // 
             // toolStripButton_performance
             // 
             toolStripButton_performance.CheckOnClick = true;
@@ -102,6 +114,35 @@ namespace ACQ.Rapid
             toolStripButton_copyLog.Text = "Copy Log";
             toolStripButton_copyLog.ToolTipText = "Copy the in-memory activity log to the clipboard";
             toolStripButton_copyLog.Click += copyLog_Click;
+            // 
+            // toolStripSeparator2
+            // 
+            toolStripSeparator2.Name = "toolStripSeparator2";
+            toolStripSeparator2.Size = new System.Drawing.Size(6, 25);
+            // 
+            // toolStripLabel1
+            // 
+            toolStripLabel1.Name = "toolStripLabel1";
+            toolStripLabel1.Size = new System.Drawing.Size(72, 22);
+            toolStripLabel1.Text = "Speed Limit:";
+            // 
+            // toolStripComboBox1
+            // 
+            toolStripComboBox1.Name = "toolStripComboBox1";
+            toolStripComboBox1.Size = new System.Drawing.Size(121, 25);
+            // 
+            // toolStripSeparator3
+            // 
+            toolStripSeparator3.Name = "toolStripSeparator3";
+            toolStripSeparator3.Size = new System.Drawing.Size(6, 25);
+            // 
+            // toolStripButton_pause
+            // 
+            toolStripButton_pause.Image = (System.Drawing.Image)resources.GetObject("toolStripButton_pause.Image");
+            toolStripButton_pause.ImageTransparentColor = System.Drawing.Color.Magenta;
+            toolStripButton_pause.Name = "toolStripButton_pause";
+            toolStripButton_pause.Size = new System.Drawing.Size(58, 22);
+            toolStripButton_pause.Text = "Pause";
             // 
             // statusStrip1
             // 
@@ -266,7 +307,7 @@ namespace ACQ.Rapid
             Controls.Add(toolStrip1);
             Margin = new System.Windows.Forms.Padding(4, 3, 4, 3);
             Name = "MainForm";
-            Text = "ACQ.Rapid 1.0";
+            Text = "ACQ.Rapid";
             toolStrip1.ResumeLayout(false);
             toolStrip1.PerformLayout();
             statusStrip1.ResumeLayout(false);
@@ -303,6 +344,12 @@ namespace ACQ.Rapid
         private System.Windows.Forms.Button button_sendChat;
         private System.Windows.Forms.TabPage tabPage3_log;
         private System.Windows.Forms.RichTextBox richTextBox_log;
+        private System.Windows.Forms.ToolStripSeparator toolStripSeparator1;
+        private System.Windows.Forms.ToolStripSeparator toolStripSeparator2;
+        private System.Windows.Forms.ToolStripLabel toolStripLabel1;
+        private System.Windows.Forms.ToolStripComboBox toolStripComboBox1;
+        private System.Windows.Forms.ToolStripSeparator toolStripSeparator3;
+        private System.Windows.Forms.ToolStripButton toolStripButton_pause;
     }
 }
 

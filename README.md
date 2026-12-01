@@ -9,10 +9,12 @@
 - One-to-one sessions using a randomly generated, one-time pairing code.
 - Direct peer-to-peer WebRTC data channel; no TURN relay is configured.
 - Text chat after the data channel is established.
-- Drag and drop files to send in either direction.
+- Drag and drop one or more files to send in either direction. Additional files can be added while a transfer is active; outgoing files are queued and sent one at a time in the order added.
 - The receiver must approve each incoming file before it is saved to Downloads.
 - SHA-256 verification after a completed transfer.
-- Transfer progress, speed, and status in the Files tab.
+- Transfer progress, current and overall speed, active total time, and ETA in the Files tab. Overall speed and ETA use elapsed transfer time and exclude pauses.
+- Pause and resume active transfers from either peer; pause/resume is available only while the same peer session remains connected.
+- Configurable upload-only speed limit: unlimited (0), 10, 25, 50, 75, or 100 Mbit/s. The setting affects outgoing file data only and can be changed during a transfer.
 - Optional in-memory performance diagnostics and a copyable activity log.
 
 ## Requirements
@@ -48,11 +50,14 @@ Run `ACQ.Rapid.exe` from the publish directory. Keep the executable and its acco
 2. On the first computer, select **Connect**. The app creates a one-time pairing code and copies it to the clipboard.
 3. Share that code privately with the intended recipient.
 4. On the second computer, select **Join** and enter the code.
-5. Wait for the direct WebRTC connection. Use the Log tab to see signaling and connection status.
-6. Drag files into the Files tab to send them. The other person must accept or reject each incoming file.
+5. Wait for the direct WebRTC connection. Use the Log tab to see signaling and connection status. Once paired, both **Connect** and **Join** change to **Disconnect**; select either and confirm to end the session.
+6. Drag one or more files into the Files tab to add them to the send queue. You can add more files while a transfer is active; queued files are sent one at a time in order. The other person must accept or reject each incoming file.
 7. A received, accepted file is saved to the recipient's Downloads folder. The receiver verifies its SHA-256 hash when the transfer finishes.
+8. During an active transfer, use **Pause** to pause transfers on both peers, then **Resume** to continue. Pause/resume works only for the current connected session; it does not persist across disconnection or app restart. An interrupted transfer must be sent again from the beginning.
+9. Choose an upload limit from the toolbar. The selected limit applies only to files sent from that computer; it does not limit incoming downloads. **0 - Unlimited** disables pacing. You can change the selection while a file is uploading.
 
-Either connected peer can send files. Pairing codes are bearer secrets: anyone who obtains a valid code may attempt to join its session. Do not post or send a code in a public channel.
+Either connected peer can send files.
+Pairing codes are bearer secrets: anyone who obtains a valid code may attempt to join its session. Do not post or send a code in a public channel. Both computers should run a build that supports pause/resume.
 
 ## Signaling Worker configuration
 

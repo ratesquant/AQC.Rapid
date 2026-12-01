@@ -22,10 +22,10 @@ namespace ACQ.Rapid
         private readonly RtcPeerConnection _peerConnection;
         private readonly bool _isOfferer;
         private readonly SemaphoreSlim _incomingSignalLock = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim _outgoingFileSendLock = new SemaphoreSlim(1, 1);
         private const int FilePacketMaximumSize = 64 * 1024;
         private const int FileChunkHeaderSize = 20;
         private const int FileChunkSize = FilePacketMaximumSize - FileChunkHeaderSize;
-        private const long MaximumBufferedFileBytes = 16 * 1024 * 1024;
         private const int FileStreamBufferSize = 1024 * 1024;
         private const string FileControlPrefix = "ACQ_RAPID_FILE_V1:";
         private readonly object _candidateLock = new object();
@@ -34,6 +34,7 @@ namespace ACQ.Rapid
         private readonly List<RtcCandidate> _pendingCandidates = new List<RtcCandidate>();
         private readonly CancellationTokenSource _transferCancellation = new CancellationTokenSource();
         private int _performanceLoggingEnabled;
+        private int _uploadSpeedLimitMbps;
         private int _dataChannelOpened;
         private bool _remoteDescriptionSet;
         private IRtcDataChannel _dataChannel;
@@ -69,6 +70,64 @@ namespace ACQ.Rapid
         public void SetPerformanceLogging(bool enabled)
         {
             Interlocked.Exchange(ref _performanceLoggingEnabled, enabled ? 1 : 0);
+        }
+
+        public void SetUploadSpeedLimitMbps(int limitMbps)
+        {
+            if (limitMbps != 0 && limitMbps != 10 && limitMbps != 25 && limitMbps != 50 && limitMbps != 75 && limitMbps != 100)
+            {
+                throw new ArgumentOutOfRangeException(nameof(limitMbps), "Upload speed must be unlimited or one of the supported Mbit/s values.");
+            }
+
+            Interlocked.Exchange(ref _uploadSpeedLimitMbps, limitMbps);
+        }
+
+        public void SetFileTransfersPaused(bool paused)
+        {
+            ThrowIfDisposed();
+            OutgoingFileTransfer outgoing;
+            IncomingFileTransfer incoming;
+            lock (_transferLock)
+            {
+                outgoing = _outgoingTransfer;
+                incoming = _incomingTransfer;
+            }
+
+            if (outgoing != null && (Volatile.Read(ref outgoing.Started) == 1 || Volatile.Read(ref outgoing.IsPaused) == 1))
+            {
+                SetOutgoingPaused(outgoing, paused);
+                try
+                {
+                    SendFileControl(new FileTransferMessage
+                    {
+                        Type = paused ? "file-pause" : "file-resume",
+                        Id = outgoing.Id
+                    });
+                }
+                catch
+                {
+                    SetOutgoingPaused(outgoing, !paused);
+                    throw;
+                }
+            }
+
+            if (incoming != null && incoming.Stream != null)
+            {
+                SetIncomingPaused(incoming, paused);
+                try
+                {
+                    SendFileControl(new FileTransferMessage
+                    {
+                        Type = paused ? "file-pause" : "file-resume",
+                        Id = incoming.Id
+                    });
+                }
+                catch
+                {
+                    SetIncomingPaused(incoming, !paused);
+                    throw;
+                }
+            }
         }
 
         private bool IsPerformanceLoggingEnabled
@@ -442,14 +501,34 @@ namespace ACQ.Rapid
             }
 
             var transfer = new OutgoingFileTransfer(Guid.NewGuid().ToString("N"), fileInfo.FullName, fileInfo.Name, fileInfo.Length);
-            lock (_transferLock)
+            RaiseFileProgress(transfer.Id, transfer.FileName, true, 0, transfer.TotalBytes, 0, "Queued", transfer.SourcePath);
+
+            var sendLockAcquired = false;
+            try
             {
-                if (_outgoingTransfer != null)
+                await _outgoingFileSendLock.WaitAsync(_transferCancellation.Token).ConfigureAwait(false);
+                sendLockAcquired = true;
+                ThrowIfDisposed();
+                lock (_transferLock)
                 {
-                    throw new InvalidOperationException("A file is already being sent. Wait for it to finish before sending another.");
+                    if (_outgoingTransfer != null)
+                    {
+                        throw new InvalidOperationException("Another file transfer is already active.");
+                    }
+
+                    _outgoingTransfer = transfer;
+                }
+            }
+            catch (Exception exception)
+            {
+                if (sendLockAcquired)
+                {
+                    _outgoingFileSendLock.Release();
                 }
 
-                _outgoingTransfer = transfer;
+                var status = exception is TaskCanceledException || exception is OperationCanceledException ? "Interrupted" : "Failed";
+                RaiseFileProgress(transfer.Id, transfer.FileName, true, 0, transfer.TotalBytes, 0, status, transfer.SourcePath);
+                throw;
             }
 
             try
@@ -463,12 +542,15 @@ namespace ACQ.Rapid
                 });
                 RaiseFileProgress(transfer.Id, transfer.FileName, true, 0, transfer.TotalBytes, 0, "Waiting for approval", transfer.SourcePath);
                 await transfer.Accepted.Task.WaitAsync(_transferCancellation.Token).ConfigureAwait(false);
+                StartOutgoingTransfer(transfer);
+                RaiseFileProgress(transfer.Id, transfer.FileName, true, 0, transfer.TotalBytes, 0,
+                    Volatile.Read(ref transfer.IsPaused) == 1 ? "Paused" : "Uploading", transfer.SourcePath);
                 RaiseStatus("Peer accepted " + transfer.FileName + "; upload started.");
-                var transferTimer = Stopwatch.StartNew();
                 var enqueueTimer = Stopwatch.StartNew();
                 double enqueueMilliseconds = 0;
                 double acknowledgementWaitMilliseconds = 0;
-                long totalCapacityWaitTicks = 0;
+                long totalWindowWaitTicks = 0;
+                long totalUploadLimitWaitTicks = 0;
                 long peakUnacknowledgedBytes = 0;
                 long unacknowledgedAtFinishBytes = 0;
 
@@ -486,13 +568,15 @@ namespace ACQ.Rapid
                     var performanceWindow = Stopwatch.StartNew();
                     long readTicks = 0;
                     long hashTicks = 0;
-                    long capacityWaitTicks = 0;
+                    long windowWaitTicks = 0;
+                    long uploadLimitWaitTicks = 0;
                     long sendTicks = 0;
                     long peakUnacknowledgedWindowBytes = 0;
                     int performanceChunks = 0;
                     while (sentBytes < transfer.TotalBytes)
                     {
                         _transferCancellation.Token.ThrowIfCancellationRequested();
+                        await WaitIfTransferResumedAsync(transfer, _transferCancellation.Token).ConfigureAwait(false);
                         var requested = (int)Math.Min(buffer.Length, transfer.TotalBytes - sentBytes);
                         var stageStarted = Stopwatch.GetTimestamp();
                         var count = await stream.ReadAsync(buffer, 0, requested, _transferCancellation.Token).ConfigureAwait(false);
@@ -506,6 +590,7 @@ namespace ACQ.Rapid
                             throw new EndOfStreamException("The selected file ended before the transfer completed.");
                         }
 
+                        await WaitIfTransferResumedAsync(transfer, _transferCancellation.Token).ConfigureAwait(false);
                         stageStarted = Stopwatch.GetTimestamp();
                         hash.AppendData(buffer, 0, count);
                         if (IsPerformanceLoggingEnabled)
@@ -517,22 +602,40 @@ namespace ACQ.Rapid
                         await WaitForDataChannelCapacityAsync(transfer, requested, _transferCancellation.Token).ConfigureAwait(false);
                         if (IsPerformanceLoggingEnabled)
                         {
-                            var capacityWait = Stopwatch.GetTimestamp() - stageStarted;
-                            capacityWaitTicks += capacityWait;
-                            totalCapacityWaitTicks += capacityWait;
+                            var windowWait = Stopwatch.GetTimestamp() - stageStarted;
+                            windowWaitTicks += windowWait;
+                            totalWindowWaitTicks += windowWait;
+                            stageStarted = Stopwatch.GetTimestamp();
+                        }
+
+                        await WaitForUploadRateAsync(transfer, count, _transferCancellation.Token).ConfigureAwait(false);
+                        if (IsPerformanceLoggingEnabled)
+                        {
+                            var uploadLimitWait = Stopwatch.GetTimestamp() - stageStarted;
+                            uploadLimitWaitTicks += uploadLimitWait;
+                            totalUploadLimitWaitTicks += uploadLimitWait;
                         }
 
                         var packet = new byte[FileChunkHeaderSize + count];
                         Buffer.BlockCopy(Guid.ParseExact(transfer.Id, "N").ToByteArray(), 0, packet, 0, 16);
-                        Buffer.BlockCopy(BitConverter.GetBytes(sequence++), 0, packet, 16, 4);
+                        Buffer.BlockCopy(BitConverter.GetBytes(sequence), 0, packet, 16, 4);
                         Buffer.BlockCopy(buffer, 0, packet, 20, count);
-                        sentBytes += count;
-                        Interlocked.Exchange(ref transfer.TransferredBytes, sentBytes);
-                        stageStarted = Stopwatch.GetTimestamp();
-                        lock (_dataChannelSendLock)
+                        while (true)
                         {
-                            ThrowIfDataChannelUnavailable();
-                            _dataChannel.Send(packet);
+                            await WaitIfTransferResumedAsync(transfer, _transferCancellation.Token).ConfigureAwait(false);
+                            stageStarted = Stopwatch.GetTimestamp();
+                            lock (_dataChannelSendLock)
+                            {
+                                ThrowIfDataChannelUnavailable();
+                                if (Volatile.Read(ref transfer.IsPaused) == 0)
+                                {
+                                    sentBytes += count;
+                                    Interlocked.Exchange(ref transfer.TransferredBytes, sentBytes);
+                                    sequence++;
+                                    _dataChannel.Send(packet);
+                                    break;
+                                }
+                            }
                         }
 
                         if (IsPerformanceLoggingEnabled)
@@ -547,7 +650,7 @@ namespace ACQ.Rapid
                         if (IsPerformanceLoggingEnabled && performanceWindow.Elapsed >= TimeSpan.FromSeconds(1))
                         {
                             ReportPerformance(string.Format(
-                                "role=sender file={0} sent={1}/{2} rate={3:F1}KiB/s chunks={4} read={5:F1}ms hash={6:F1}ms backpressure={7:F1}ms sendCall={8:F1}ms peakUnacknowledged={9}KiB",
+                                "role=sender file={0} sent={1}/{2} rate={3:F1}KiB/s chunks={4} read={5:F1}ms hash={6:F1}ms windowWait={7:F1}ms uploadLimitWait={8:F1}ms sendCall={9:F1}ms windowMiB={10} uploadLimitMbps={11} peakUnacknowledged={12}KiB",
                                 transfer.FileName,
                                 sentBytes,
                                 transfer.TotalBytes,
@@ -555,14 +658,18 @@ namespace ACQ.Rapid
                                 performanceChunks,
                                 TicksToMilliseconds(readTicks),
                                 TicksToMilliseconds(hashTicks),
-                                TicksToMilliseconds(capacityWaitTicks),
+                                TicksToMilliseconds(windowWaitTicks),
+                                TicksToMilliseconds(uploadLimitWaitTicks),
                                 TicksToMilliseconds(sendTicks),
+                                ConnectionParameters.MaximumBufferedFileMiB,
+                                Volatile.Read(ref _uploadSpeedLimitMbps),
                                 peakUnacknowledgedWindowBytes / 1024));
                             transfer.LastPerformanceBytes = sentBytes;
                             performanceWindow.Restart();
                             readTicks = 0;
                             hashTicks = 0;
-                            capacityWaitTicks = 0;
+                            windowWaitTicks = 0;
+                            uploadLimitWaitTicks = 0;
                             sendTicks = 0;
                             peakUnacknowledgedWindowBytes = 0;
                             performanceChunks = 0;
@@ -574,28 +681,48 @@ namespace ACQ.Rapid
                         throw new IOException("The selected file changed while it was being transferred.");
                     }
 
+                    await WaitIfTransferResumedAsync(transfer, _transferCancellation.Token).ConfigureAwait(false);
                     enqueueMilliseconds = enqueueTimer.Elapsed.TotalMilliseconds;
                     unacknowledgedAtFinishBytes = sentBytes - Interlocked.Read(ref transfer.AcknowledgedBytes);
                     var digest = BitConverter.ToString(hash.GetHashAndReset()).Replace("-", string.Empty).ToLowerInvariant();
-                    SendFileControl(new FileTransferMessage { Type = "file-finish", Id = transfer.Id, Hash = digest });
+                    while (true)
+                    {
+                        await WaitIfTransferResumedAsync(transfer, _transferCancellation.Token).ConfigureAwait(false);
+                        lock (_dataChannelSendLock)
+                        {
+                            ThrowIfDataChannelUnavailable();
+                            if (Volatile.Read(ref transfer.IsPaused) == 0)
+                            {
+                                Interlocked.Exchange(ref transfer.Started, 0);
+                                RaiseFileProgress(transfer.Id, transfer.FileName, true, sentBytes, transfer.TotalBytes,
+                                    transfer.ReportedSpeed, "Verifying", transfer.SourcePath);
+                                SendFileControl(new FileTransferMessage { Type = "file-finish", Id = transfer.Id, Hash = digest });
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 var acknowledgementTimer = Stopwatch.StartNew();
                 await transfer.Completed.Task.WaitAsync(_transferCancellation.Token).ConfigureAwait(false);
                 acknowledgementWaitMilliseconds = acknowledgementTimer.Elapsed.TotalMilliseconds;
                 ReportPerformance(string.Format(
-                    "role=sender-summary file={0} bytes={1} enqueue={2:F1}ms backpressure={3:F1}ms ackWait={4:F1}ms total={5:F1}ms peakUnacknowledged={6}KiB unacknowledgedAtFinish={7}KiB unacknowledgedAfterAck={8}KiB",
+                    "role=sender-summary file={0} bytes={1} enqueue={2:F1}ms windowWait={3:F1}ms uploadLimitWait={4:F1}ms ackWait={5:F1}ms total={6:F1}ms windowMiB={7} uploadLimitMbps={8} peakUnacknowledged={9}KiB unacknowledgedAtFinish={10}KiB unacknowledgedAfterAck={11}KiB",
                     transfer.FileName,
                     transfer.TotalBytes,
                     enqueueMilliseconds,
-                    TicksToMilliseconds(totalCapacityWaitTicks),
+                    TicksToMilliseconds(totalWindowWaitTicks),
+                    TicksToMilliseconds(totalUploadLimitWaitTicks),
                     acknowledgementWaitMilliseconds,
-                    transferTimer.Elapsed.TotalMilliseconds,
+                    transfer.ActiveTimer.Elapsed.TotalMilliseconds,
+                    ConnectionParameters.MaximumBufferedFileMiB,
+                    Volatile.Read(ref _uploadSpeedLimitMbps),
                     peakUnacknowledgedBytes / 1024,
                     unacknowledgedAtFinishBytes / 1024,
                     Math.Max(0, (Interlocked.Read(ref transfer.TransferredBytes) - Interlocked.Read(ref transfer.AcknowledgedBytes)) / 1024)));
+                transfer.ActiveTimer.Stop();
                 RaiseFileProgress(transfer.Id, transfer.FileName, true, transfer.TotalBytes, transfer.TotalBytes,
-                    transfer.ReportedSpeed, "Complete", transfer.SourcePath);
+                    transfer.ReportedSpeed, "Complete", transfer.SourcePath, transfer.ActiveTimer.Elapsed);
                 RaiseStatus("File sent and verified by the peer: " + transfer.FileName);
             }
             catch (Exception exception)
@@ -612,11 +739,13 @@ namespace ACQ.Rapid
                     }
                 }
 
+                transfer.ActiveTimer.Stop();
                 transfer.Accepted.TrySetException(exception);
                 transfer.Completed.TrySetException(exception);
                 var status = transfer.Rejected ? "Rejected" :
                     exception is TaskCanceledException || exception is OperationCanceledException ? "Cancelled" : "Failed";
-                RaiseFileProgress(transfer.Id, transfer.FileName, true, transfer.TransferredBytes, transfer.TotalBytes, 0, status, transfer.SourcePath);
+                RaiseFileProgress(transfer.Id, transfer.FileName, true, transfer.TransferredBytes, transfer.TotalBytes, 0,
+                    status, transfer.SourcePath, transfer.ActiveTimer.Elapsed);
                 throw;
             }
             finally
@@ -628,6 +757,8 @@ namespace ACQ.Rapid
                         _outgoingTransfer = null;
                     }
                 }
+
+                _outgoingFileSendLock.Release();
             }
         }
 
@@ -697,6 +828,84 @@ namespace ACQ.Rapid
             RaiseFileProgress(transfer.Id, transfer.FileName, false, 0, transfer.TotalBytes, 0, "Rejected", null);
         }
 
+        private void SetOutgoingPaused(OutgoingFileTransfer transfer, bool paused)
+        {
+            lock (_dataChannelSendLock)
+            {
+                lock (transfer.PauseLock)
+                {
+                    if ((transfer.IsPaused == 1) == paused)
+                    {
+                        return;
+                    }
+
+                    transfer.IsPaused = paused ? 1 : 0;
+                    if (paused)
+                    {
+                        transfer.ActiveTimer.Stop();
+                        transfer.ResumeSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    }
+                    else
+                    {
+                        if (Volatile.Read(ref transfer.Started) == 1)
+                        {
+                            transfer.ActiveTimer.Start();
+                        }
+
+                        transfer.ResumeSignal.TrySetResult(true);
+                    }
+                }
+            }
+
+            var status = paused ? "Paused" :
+                Volatile.Read(ref transfer.Started) == 1 ? "Uploading" : "Verifying";
+            RaiseFileProgress(transfer.Id, transfer.FileName, true, Interlocked.Read(ref transfer.AcknowledgedBytes),
+                transfer.TotalBytes, transfer.ReportedSpeed, status, transfer.SourcePath);
+        }
+
+        private static void StartOutgoingTransfer(OutgoingFileTransfer transfer)
+        {
+            lock (transfer.PauseLock)
+            {
+                Interlocked.Exchange(ref transfer.Started, 1);
+                if (transfer.IsPaused == 0)
+                {
+                    transfer.ActiveTimer.Start();
+                }
+            }
+        }
+
+        private void SetIncomingPaused(IncomingFileTransfer transfer, bool paused)
+        {
+            string pendingFinishHash = null;
+            lock (transfer.StateLock)
+            {
+                if (transfer.Finalizing || (transfer.IsPaused == 1) == paused)
+                {
+                    return;
+                }
+
+                transfer.IsPaused = paused ? 1 : 0;
+                if (paused)
+                {
+                    transfer.Timer.Stop();
+                }
+                else
+                {
+                    transfer.Timer.Start();
+                    pendingFinishHash = transfer.PendingFinishHash;
+                    transfer.PendingFinishHash = null;
+                }
+            }
+
+            RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes,
+                transfer.ReportedSpeed, paused ? "Paused" : "Downloading", transfer.LocalPath);
+            if (pendingFinishHash != null)
+            {
+                HandleIncomingFileFinish(new FileTransferMessage { Type = "file-finish", Id = transfer.Id, Hash = pendingFinishHash });
+            }
+        }
+
         private static double TicksToMilliseconds(long ticks)
         {
             return ticks * 1000.0 / Stopwatch.Frequency;
@@ -704,11 +913,66 @@ namespace ACQ.Rapid
 
         private async Task WaitForDataChannelCapacityAsync(OutgoingFileTransfer transfer, int nextChunkBytes, CancellationToken cancellationToken)
         {
-            while (Interlocked.Read(ref transfer.TransferredBytes) - Interlocked.Read(ref transfer.AcknowledgedBytes) + nextChunkBytes > MaximumBufferedFileBytes)
+            while (Interlocked.Read(ref transfer.TransferredBytes) - Interlocked.Read(ref transfer.AcknowledgedBytes) + nextChunkBytes > ConnectionParameters.MaximumBufferedFileBytes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                await WaitIfTransferResumedAsync(transfer, cancellationToken).ConfigureAwait(false);
                 ThrowIfDataChannelUnavailable();
                 await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            }
+
+            await WaitIfTransferResumedAsync(transfer, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task WaitForUploadRateAsync(OutgoingFileTransfer transfer, int chunkBytes, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                await WaitIfTransferResumedAsync(transfer, cancellationToken).ConfigureAwait(false);
+                var limitMbps = Volatile.Read(ref _uploadSpeedLimitMbps);
+                if (limitMbps == 0)
+                {
+                    transfer.NextUploadSendTimestamp = 0;
+                    transfer.LastUploadLimitMbps = 0;
+                    return;
+                }
+
+                var now = Stopwatch.GetTimestamp();
+                if (transfer.LastUploadLimitMbps != limitMbps)
+                {
+                    transfer.NextUploadSendTimestamp = now;
+                    transfer.LastUploadLimitMbps = limitMbps;
+                }
+
+                if (transfer.NextUploadSendTimestamp > now)
+                {
+                    var delay = TimeSpan.FromSeconds((transfer.NextUploadSendTimestamp - now) / (double)Stopwatch.Frequency);
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                var chunkIntervalTicks = (long)Math.Ceiling(chunkBytes * 8d * Stopwatch.Frequency / (limitMbps * 1000000d));
+                transfer.NextUploadSendTimestamp = now + chunkIntervalTicks;
+                return;
+            }
+        }
+
+        private static async Task WaitIfTransferResumedAsync(OutgoingFileTransfer transfer, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task resumeTask;
+                lock (transfer.PauseLock)
+                {
+                    if (transfer.IsPaused == 0)
+                    {
+                        return;
+                    }
+
+                    resumeTask = transfer.ResumeSignal.Task;
+                }
+
+                await resumeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -730,7 +994,7 @@ namespace ACQ.Rapid
             {
                 HandleIncomingFileOffer(message);
             }
-            else if (message.Type == "file-accept" || message.Type == "file-reject" || message.Type == "file-progress" || message.Type == "file-complete" || message.Type == "file-error")
+            else if (message.Type == "file-accept" || message.Type == "file-reject" || message.Type == "file-progress" || message.Type == "file-complete" || message.Type == "file-error" || message.Type == "file-pause" || message.Type == "file-resume")
             {
                 HandleOutgoingFileControl(message);
             }
@@ -778,6 +1042,20 @@ namespace ACQ.Rapid
 
             if (transfer == null || transfer.Id != message.Id)
             {
+                if (message.Type == "file-pause" || message.Type == "file-resume")
+                {
+                    IncomingFileTransfer incoming;
+                    lock (_transferLock)
+                    {
+                        incoming = _incomingTransfer;
+                    }
+
+                    if (incoming != null && incoming.Id == message.Id && incoming.Stream != null)
+                    {
+                        SetIncomingPaused(incoming, message.Type == "file-pause");
+                    }
+                }
+
                 return;
             }
 
@@ -792,6 +1070,10 @@ namespace ACQ.Rapid
                 transfer.Accepted.TrySetException(exception);
                 transfer.Completed.TrySetException(exception);
             }
+            else if (message.Type == "file-pause" || message.Type == "file-resume")
+            {
+                SetOutgoingPaused(transfer, message.Type == "file-pause");
+            }
             else if (message.Type == "file-progress")
             {
                 if (message.Transferred < Interlocked.Read(ref transfer.AcknowledgedBytes) ||
@@ -804,7 +1086,7 @@ namespace ACQ.Rapid
                 Interlocked.Exchange(ref transfer.AcknowledgedBytes, message.Transferred);
                 transfer.ReportedSpeed = message.Speed;
                 RaiseFileProgress(transfer.Id, transfer.FileName, true, message.Transferred, transfer.TotalBytes,
-                    message.Speed, "Uploading", transfer.SourcePath);
+                    message.Speed, Volatile.Read(ref transfer.IsPaused) == 1 ? "Paused" : "Uploading", transfer.SourcePath);
             }
             else if (message.Type == "file-complete")
             {
@@ -870,6 +1152,7 @@ namespace ACQ.Rapid
                 var elapsed = transfer.Timer.Elapsed - transfer.LastProgress;
                 var bytesSinceProgress = transfer.ReceivedBytes - transfer.LastProgressBytes;
                 var speed = bytesSinceProgress / Math.Max(elapsed.TotalSeconds, 0.001);
+                transfer.ReportedSpeed = speed;
                 transfer.LastProgress = transfer.Timer.Elapsed;
                 transfer.LastProgressBytes = transfer.ReceivedBytes;
                 if (measurePerformance)
@@ -896,7 +1179,7 @@ namespace ACQ.Rapid
                     Speed = speed
                 });
                 RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes,
-                    speed, "Downloading", transfer.LocalPath);
+                    speed, Volatile.Read(ref transfer.IsPaused) == 1 ? "Paused" : "Downloading", transfer.LocalPath);
             }
         }
 
@@ -921,7 +1204,9 @@ namespace ACQ.Rapid
                     RaiseStatus("Could not notify the peer that received file data was invalid: " + notificationException.Message);
                 }
 
-                RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes, 0, "Failed", null);
+                transfer.Timer.Stop();
+                RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes,
+                    0, "Failed", null, transfer.Timer.Elapsed);
             }
 
             RaiseFault(exception);
@@ -940,6 +1225,29 @@ namespace ACQ.Rapid
                 throw new InvalidDataException("Received a file completion without an accepted offer.");
             }
 
+            lock (transfer.StateLock)
+            {
+                if (transfer.Finalizing)
+                {
+                    return;
+                }
+
+                if (transfer.IsPaused == 1)
+                {
+                    if (transfer.PendingFinishHash != null && transfer.PendingFinishHash != message.Hash)
+                    {
+                        throw new InvalidDataException("The peer sent conflicting file completion messages.");
+                    }
+
+                    transfer.PendingFinishHash = message.Hash;
+                    return;
+                }
+
+                transfer.Finalizing = true;
+            }
+
+            RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes,
+                transfer.ReportedSpeed, "Verifying", transfer.LocalPath);
             try
             {
                 if (transfer.ReceivedBytes != transfer.TotalBytes || !IsValidSha256(message.Hash))
@@ -960,6 +1268,7 @@ namespace ACQ.Rapid
                 transfer.Stream = null;
                 transfer.Hash = null;
                 File.Move(transfer.TemporaryPath, transfer.LocalPath);
+                transfer.Timer.Stop();
                 lock (_transferLock)
                 {
                     if (ReferenceEquals(_incomingTransfer, transfer))
@@ -977,11 +1286,12 @@ namespace ACQ.Rapid
                     Speed = finalSpeed
                 });
                 RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.TotalBytes, transfer.TotalBytes,
-                    finalSpeed, "Complete", transfer.LocalPath);
+                    finalSpeed, "Complete", transfer.LocalPath, transfer.Timer.Elapsed);
                 RaiseStatus("Received file and verified SHA-256: " + transfer.FileName);
             }
             catch (Exception exception)
             {
+                transfer.Timer.Stop();
                 CleanupIncomingTransfer(transfer);
                 lock (_transferLock)
                 {
@@ -1000,7 +1310,8 @@ namespace ACQ.Rapid
                     RaiseStatus("Could not notify the peer that file verification failed: " + notificationException.Message);
                 }
 
-                RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes, 0, "Failed", null);
+                RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes,
+                    0, "Failed", null, transfer.Timer.Elapsed);
                 RaiseFault(exception);
             }
         }
@@ -1029,9 +1340,29 @@ namespace ACQ.Rapid
             }
         }
 
-        private void RaiseFileProgress(string id, string name, bool isUpload, long transferred, long total, double speed, string status, string localPath)
+        private void RaiseFileProgress(string id, string name, bool isUpload, long transferred, long total, double speed, string status, string localPath, TimeSpan? activeElapsed = null)
         {
-            FileTransferProgressChanged?.Invoke(this, new FileTransferProgressEventArgs(id, name, isUpload, transferred, total, speed, status, localPath));
+            var elapsed = activeElapsed ?? GetActiveElapsed(id);
+            FileTransferProgressChanged?.Invoke(this, new FileTransferProgressEventArgs(id, name, isUpload,
+                transferred, total, speed, elapsed, status, localPath));
+        }
+
+        private TimeSpan GetActiveElapsed(string transferId)
+        {
+            lock (_transferLock)
+            {
+                if (_outgoingTransfer != null && _outgoingTransfer.Id == transferId)
+                {
+                    return _outgoingTransfer.ActiveTimer.Elapsed;
+                }
+
+                if (_incomingTransfer != null && _incomingTransfer.Id == transferId)
+                {
+                    return _incomingTransfer.Timer.Elapsed;
+                }
+            }
+
+            return TimeSpan.Zero;
         }
 
         private static bool IsSafeFileName(string name)
@@ -1114,6 +1445,8 @@ namespace ACQ.Rapid
                 TotalBytes = totalBytes;
                 Accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                ResumeSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                ResumeSignal.TrySetResult(true);
             }
 
             public string Id;
@@ -1124,7 +1457,14 @@ namespace ACQ.Rapid
             public long AcknowledgedBytes;
             public long LastPerformanceBytes;
             public double ReportedSpeed;
+            public Stopwatch ActiveTimer = new Stopwatch();
             public bool Rejected;
+            public int Started;
+            public int IsPaused;
+            public int LastUploadLimitMbps;
+            public long NextUploadSendTimestamp;
+            public object PauseLock = new object();
+            public TaskCompletionSource<bool> ResumeSignal;
             public TaskCompletionSource<bool> Accepted;
             public TaskCompletionSource<bool> Completed;
         }
@@ -1149,8 +1489,13 @@ namespace ACQ.Rapid
             public FileStream Stream;
             public IncrementalHash Hash;
             public Stopwatch Timer;
+            public int IsPaused;
+            public string PendingFinishHash;
+            public bool Finalizing;
+            public object StateLock = new object();
             public TimeSpan LastProgress;
             public long LastProgressBytes;
+            public double ReportedSpeed;
             public long WriteTicks;
             public long HashTicks;
             public int PerformanceChunks;
@@ -1233,15 +1578,19 @@ namespace ACQ.Rapid
 
             if (outgoing != null)
             {
+                outgoing.ActiveTimer.Stop();
                 outgoing.Accepted.TrySetCanceled();
                 outgoing.Completed.TrySetCanceled();
-                RaiseFileProgress(outgoing.Id, outgoing.FileName, true, outgoing.TransferredBytes, outgoing.TotalBytes, 0, "Interrupted", outgoing.SourcePath);
+                RaiseFileProgress(outgoing.Id, outgoing.FileName, true, outgoing.TransferredBytes, outgoing.TotalBytes,
+                    0, "Interrupted", outgoing.SourcePath, outgoing.ActiveTimer.Elapsed);
             }
 
             if (incoming != null)
             {
+                incoming.Timer.Stop();
                 CleanupIncomingTransfer(incoming);
-                RaiseFileProgress(incoming.Id, incoming.FileName, false, incoming.ReceivedBytes, incoming.TotalBytes, 0, "Interrupted", null);
+                RaiseFileProgress(incoming.Id, incoming.FileName, false, incoming.ReceivedBytes, incoming.TotalBytes,
+                    0, "Interrupted", null, incoming.Timer.Elapsed);
             }
 
             _transferCancellation.Dispose();

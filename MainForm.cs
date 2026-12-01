@@ -18,20 +18,31 @@ namespace ACQ.Rapid
         private readonly object _chatSessionLock = new object();
         private readonly Dictionary<string, ListViewItem> _fileTransferRows = new Dictionary<string, ListViewItem>();
         private readonly Dictionary<string, DateTime> _fileTransferLastLogTime = new Dictionary<string, DateTime>();
+        private ToolStripButton _transferPauseButton;
+        private string _transferPauseIconAction;
         private Color _fileListDefaultBackColor;
         private int _signalingConnected;
+        private bool _pairingInProgress;
 
         public MainForm()
         {
             InitializeComponent();
+            var assemblyVersion = typeof(MainForm).Assembly.GetName().Version;
+            Text = "ACQ.Rapid " + assemblyVersion.Major + "." + assemblyVersion.Minor;
             InitializeToolbarIcons();
+            InitializeTransferPauseButton();
+            InitializeUploadSpeedLimit();
             InitializeFileList();
             richTextBox_log.ReadOnly = true;
             richTextBox1.ReadOnly = true;
             textBox_chatInput.Enabled = false;
             button_sendChat.Enabled = false;
             toolStripStatusLabel1.Text = "Not connected";
-            Shown += (sender, args) => LogActivity("Application started.");
+            Shown += (sender, args) =>
+            {
+                LogActivity("Application started.");
+                LogActivity("Initial transfer settings: upload limit=" + GetSelectedUploadSpeedLimitMbps() + " Mbit/s (0 means unlimited); in-flight window=" + ConnectionParameters.MaximumBufferedFileMiB + " MiB.");
+            };
         }
 
         private void InitializeToolbarIcons()
@@ -71,6 +82,19 @@ namespace ACQ.Rapid
                     graphics.DrawLine(pen, 12, 3, 15, 3);
                     graphics.DrawLine(pen, 12, 13, 15, 13);
                 }
+                else if (action == "stop")
+                {
+                    graphics.FillRectangle(brush, 4, 4, 8, 8);
+                }
+                else if (action == "play")
+                {
+                    graphics.FillPolygon(brush, new[]
+                    {
+                        new Point(5, 3),
+                        new Point(13, 8),
+                        new Point(5, 13)
+                    });
+                }
                 else
                 {
                     graphics.DrawRectangle(pen, 5, 2, 9, 11);
@@ -83,8 +107,90 @@ namespace ACQ.Rapid
             return image;
         }
 
+        private void InitializeUploadSpeedLimit()
+        {
+            toolStripLabel1.Text = "Upload limit (Mbit/s):";
+            toolStripComboBox1.DropDownStyle = ComboBoxStyle.DropDownList;
+            toolStripComboBox1.AutoSize = false;
+            toolStripComboBox1.Width = 105;
+            toolStripComboBox1.Items.Clear();
+            toolStripComboBox1.Items.AddRange(new object[]
+            {
+                "0 - Unlimited",
+                "10 Mbit/s",
+                "25 Mbit/s",
+                "50 Mbit/s",
+                "75 Mbit/s",
+                "100 Mbit/s"
+            });
+            toolStripComboBox1.SelectedIndex = 0;
+            toolStripComboBox1.SelectedIndexChanged += uploadSpeedLimit_SelectedIndexChanged;
+        }
+
+        private int GetSelectedUploadSpeedLimitMbps()
+        {
+            var selected = toolStripComboBox1.SelectedItem as string;
+            if (string.IsNullOrEmpty(selected))
+            {
+                return 0;
+            }
+
+            var separator = selected.IndexOf(' ');
+            var value = separator < 0 ? selected : selected.Substring(0, separator);
+            int limitMbps;
+            return int.TryParse(value, out limitMbps) ? limitMbps : 0;
+        }
+
+        private void uploadSpeedLimit_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            var limitMbps = GetSelectedUploadSpeedLimitMbps();
+            if (_chatSession != null)
+            {
+                _chatSession.SetUploadSpeedLimitMbps(limitMbps);
+            }
+
+            LogActivity(limitMbps == 0
+                ? "Upload speed limit set to unlimited."
+                : "Upload speed limit set to " + limitMbps + " Mbit/s.");
+        }
+
+        private void InitializeTransferPauseButton()
+        {
+            var pauseButtons = toolStrip1.Items.Find("toolStripButton_pause", false);
+            foreach (var button in pauseButtons)
+            {
+                _transferPauseButton = button as ToolStripButton;
+                if (_transferPauseButton != null)
+                {
+                    break;
+                }
+            }
+
+            if (_transferPauseButton == null)
+            {
+                _transferPauseButton = new ToolStripButton
+                {
+                    Name = "toolStripButton_pause"
+                };
+                toolStrip1.Items.Add(_transferPauseButton);
+            }
+
+            _transferPauseButton.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+            _transferPauseButton.Text = "Pause";
+            _transferPauseButton.ToolTipText = "Pause all active file transfers";
+            _transferPauseIconAction = "stop";
+            _transferPauseButton.Image = ReplaceToolbarIcon(_transferPauseButton.Image, _transferPauseIconAction);
+            _transferPauseButton.Enabled = false;
+            _transferPauseButton.Click += transferPause_Click;
+        }
+
         private async void createPairing_Click(object sender, EventArgs e)
         {
+            if (DisconnectIfSessionIsActive() || _pairingInProgress)
+            {
+                return;
+            }
+
             var code = PairingClient.GeneratePairingCode();
             await StartPairingAsync(code, true);
             if (_pairingClient == null)
@@ -102,6 +208,11 @@ namespace ACQ.Rapid
 
         private async void joinPairing_Click(object sender, EventArgs e)
         {
+            if (DisconnectIfSessionIsActive() || _pairingInProgress)
+            {
+                return;
+            }
+
             var code = PromptForPairingCode();
             if (string.IsNullOrWhiteSpace(code))
             {
@@ -113,30 +224,101 @@ namespace ACQ.Rapid
 
         private async Task StartPairingAsync(string code, bool isHost)
         {
-            DisposePairingClient();
-            LogActivity(isHost ? "Connecting to signaling as code creator..." : "Connecting to signaling with a pairing code...");
-            var client = new PairingClient();
-            _pairingClient = client;
-            client.MessageReceived += PairingMessageReceived;
-            client.Faulted += PairingFaulted;
+            if (_pairingInProgress || Interlocked.CompareExchange(ref _signalingConnected, 0, 0) == 1)
+            {
+                return;
+            }
 
+            _pairingInProgress = true;
+            UpdatePairingButtons();
+            PairingClient client = null;
             try
             {
+                DisposePairingClient();
+                LogActivity(isHost ? "Connecting to signaling as code creator..." : "Connecting to signaling with a pairing code...");
+                client = new PairingClient();
+                _pairingClient = client;
+                client.MessageReceived += PairingMessageReceived;
+                client.Faulted += PairingFaulted;
+
                 await client.ConnectAsync(code, isHost, CancellationToken.None);
                 Interlocked.Exchange(ref _signalingConnected, 1);
+                UpdatePairingButtons();
                 LogActivity("Connected to signaling; waiting for peer.");
                 SetStatus(isHost ? "Waiting for the other person to join..." : "Connected to signaling; waiting for peer...");
             }
             catch (Exception exception)
             {
                 LogActivity("Connection failed: " + DescribeConnectionFailure(exception, code));
-                if (ReferenceEquals(_pairingClient, client))
+                if (client != null && ReferenceEquals(_pairingClient, client))
                 {
                     DisposePairingClient();
                 }
 
                 MessageBox.Show(this, exception.Message, "Could not connect", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+            finally
+            {
+                _pairingInProgress = false;
+                UpdatePairingButtons();
+            }
+        }
+
+        private bool DisconnectIfSessionIsActive()
+        {
+            if (Interlocked.CompareExchange(ref _signalingConnected, 0, 0) != 1)
+            {
+                return false;
+            }
+
+            var result = MessageBox.Show(this,
+                "Are you sure you want to disconnect?",
+                "Disconnect",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (result == DialogResult.Yes)
+            {
+                DisposePairingClient();
+                SetStatus("Disconnected.");
+            }
+
+            return true;
+        }
+
+        private void UpdatePairingButtons()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(UpdatePairingButtons));
+                return;
+            }
+
+            var connected = Interlocked.CompareExchange(ref _signalingConnected, 0, 0) == 1;
+            var text = connected ? "Disconnect" : "Connect";
+            var toolTip = connected ? "Disconnect from the current peer" : "Create a one-time pairing code";
+            if (toolStripButton1.Text != text)
+            {
+                toolStripButton1.Image = ReplaceToolbarIcon(toolStripButton1.Image, connected ? "stop" : "connect");
+                toolStripButton1.Text = text;
+                toolStripButton1.ToolTipText = toolTip;
+            }
+
+            var joinText = connected ? "Disconnect" : "Join";
+            var joinToolTip = connected ? "Disconnect from the current peer" : "Join using a pairing code";
+            if (toolStripButton_join.Text != joinText)
+            {
+                toolStripButton_join.Image = ReplaceToolbarIcon(toolStripButton_join.Image, connected ? "stop" : "join");
+                toolStripButton_join.Text = joinText;
+                toolStripButton_join.ToolTipText = joinToolTip;
+            }
+
+            toolStripButton1.Enabled = !_pairingInProgress;
+            toolStripButton_join.Enabled = !_pairingInProgress;
         }
 
         private static string DescribeConnectionFailure(Exception exception, string pairingCode)
@@ -173,6 +355,7 @@ namespace ACQ.Rapid
             if (message.Type == "peer-joined" || message.Type == "paired")
             {
                 Interlocked.Exchange(ref _signalingConnected, 1);
+                UpdatePairingButtons();
                 LogActivity("Peer connected to signaling.");
                 StartWebRtcChat(message.Type == "peer-joined");
                 SetStatus("Peer connected to signaling; negotiating direct WebRTC connection.");
@@ -186,6 +369,7 @@ namespace ACQ.Rapid
             else if (message.Type == "closed")
             {
                 Interlocked.Exchange(ref _signalingConnected, 0);
+                UpdatePairingButtons();
                 LogActivity("Signaling connection closed by the server or peer.");
                 DisposeWebRtcChatSession();
                 SetStatus("Signaling connection closed.");
@@ -243,6 +427,7 @@ namespace ACQ.Rapid
             session.FileTransferProgressChanged += FileTransferProgressChanged;
             session.PerformanceDiagnostic += PerformanceDiagnosticReceived;
             session.SetPerformanceLogging(toolStripButton_performance.Checked);
+            session.SetUploadSpeedLimitMbps(GetSelectedUploadSpeedLimitMbps());
 
             if (isOfferer)
             {
@@ -275,8 +460,10 @@ namespace ACQ.Rapid
             listView_files.Columns.Add("File", 180);
             listView_files.Columns.Add("Size", 80);
             listView_files.Columns.Add("Progress", 170);
-            listView_files.Columns.Add("Speed", 90);
-            listView_files.Columns.Add("ETA", 70);
+            listView_files.Columns.Add("Current Speed", 95);
+            listView_files.Columns.Add("Overall Speed", 95);
+            listView_files.Columns.Add("Total Time", 90);
+            listView_files.Columns.Add("ETA", 85);
             listView_files.Columns.Add("Status", 120);
             _fileListDefaultBackColor = listView_files.BackColor;
             listView_files.AllowDrop = true;
@@ -326,15 +513,27 @@ namespace ACQ.Rapid
                 return;
             }
 
+            var session = _chatSession;
+            var queuedTransfers = new List<Task>();
             foreach (var path in paths)
             {
-                try
+                queuedTransfers.Add(SendDroppedFileAsync(session, path));
+            }
+
+            await Task.WhenAll(queuedTransfers);
+        }
+
+        private async Task SendDroppedFileAsync(WebRtcChatSession session, string path)
+        {
+            try
+            {
+                await session.SendFileAsync(path);
+            }
+            catch (Exception exception)
+            {
+                LogActivity("File upload failed (" + exception.GetType().Name + "): " + exception.Message);
+                if (!(exception is OperationCanceledException))
                 {
-                    await _chatSession.SendFileAsync(path);
-                }
-                catch (Exception exception)
-                {
-                    LogActivity("File upload failed (" + exception.GetType().Name + "): " + exception.Message);
                     MessageBox.Show(this, exception.Message, "File transfer failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
@@ -355,11 +554,7 @@ namespace ACQ.Rapid
                     return;
                 }
 
-                var answer = MessageBox.Show(this,
-                    "The peer wants to send this file:\r\n\r\n" + e.FileName + "\r\n" + FormatFileSize(e.FileSize) + "\r\n\r\nAccept and save it to your Downloads folder?",
-                    "Incoming file",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question);
+                var answer = ShowIncomingFileApprovalDialog(e.FileName, e.FileSize);
                 try
                 {
                     if (answer == DialogResult.Yes)
@@ -380,6 +575,43 @@ namespace ACQ.Rapid
             }));
         }
 
+        private DialogResult ShowIncomingFileApprovalDialog(string fileName, long fileSize)
+        {
+            using (var dialog = new Form())
+            using (var messageLabel = new Label())
+            using (var acceptButton = new Button())
+            using (var rejectButton = new Button())
+            {
+                dialog.Text = "Incoming file";
+                dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.MinimizeBox = false;
+                dialog.MaximizeBox = false;
+                dialog.ShowInTaskbar = false;
+                dialog.ClientSize = new Size(420, 170);
+
+                messageLabel.AutoSize = false;
+                messageLabel.Location = new Point(16, 16);
+                messageLabel.Size = new Size(388, 95);
+                messageLabel.Text = "The peer wants to send this file:\r\n\r\n" + fileName + "\r\n" + FormatFileSize(fileSize) + "\r\n\r\nAccept and save it to your Downloads folder?";
+
+                acceptButton.Text = "Accept";
+                acceptButton.DialogResult = DialogResult.Yes;
+                acceptButton.Location = new Point(230, 128);
+                acceptButton.Size = new Size(82, 28);
+
+                rejectButton.Text = "Reject";
+                rejectButton.DialogResult = DialogResult.No;
+                rejectButton.Location = new Point(322, 128);
+                rejectButton.Size = new Size(82, 28);
+
+                dialog.Controls.AddRange(new Control[] { messageLabel, acceptButton, rejectButton });
+                dialog.AcceptButton = acceptButton;
+                dialog.CancelButton = rejectButton;
+                return dialog.ShowDialog(this);
+            }
+        }
+
         private void FileTransferProgressChanged(object sender, FileTransferProgressEventArgs e)
         {
             if (IsDisposed || Disposing || !IsHandleCreated)
@@ -398,7 +630,7 @@ namespace ACQ.Rapid
             {
                 var directionName = (e.IsUpload ? "Upload: " : "Download: ") + e.FileName;
                 item = new ListViewItem(directionName);
-                for (var index = 0; index < 5; index++)
+                for (var index = 0; index < 7; index++)
                 {
                     item.SubItems.Add(string.Empty);
                 }
@@ -411,11 +643,16 @@ namespace ACQ.Rapid
             var percent = e.TotalBytes == 0 ? 100 : (int)(100.0 * e.TransferredBytes / e.TotalBytes);
             item.SubItems[2].Text = FormatFileSize(e.TransferredBytes) + " / " + FormatFileSize(e.TotalBytes) + " (" + percent + "%)";
             item.SubItems[3].Text = e.BytesPerSecond > 0 ? FormatFileSize((long)e.BytesPerSecond) + "/s" : "--";
+            var overallSpeed = e.ActiveElapsed.TotalSeconds > 0
+                ? e.TransferredBytes / e.ActiveElapsed.TotalSeconds
+                : 0;
+            item.SubItems[4].Text = overallSpeed > 0 ? FormatFileSize((long)overallSpeed) + "/s" : "--";
+            item.SubItems[5].Text = FormatElapsed(e.ActiveElapsed);
             var remainingBytes = Math.Max(0, e.TotalBytes - e.TransferredBytes);
-            item.SubItems[4].Text = e.BytesPerSecond > 0 && e.Status != "Complete"
-                ? TimeSpan.FromSeconds(remainingBytes / e.BytesPerSecond).ToString(@"h\:mm\:ss")
+            item.SubItems[6].Text = overallSpeed > 0 && e.Status != "Complete"
+                ? FormatElapsed(TimeSpan.FromSeconds(remainingBytes / overallSpeed))
                 : "--";
-            item.SubItems[5].Text = e.Status;
+            item.SubItems[7].Text = e.Status;
             item.Tag = e.LocalPath;
 
             if (e.Status == "Uploading" || e.Status == "Downloading")
@@ -441,6 +678,67 @@ namespace ACQ.Rapid
             {
                 LogTransferActivity(e.IsUpload ? "Upload" : "Download", e.FileName, false);
             }
+
+            UpdateTransferPauseButton();
+        }
+
+        private void UpdateTransferPauseButton()
+        {
+            if (_transferPauseButton == null)
+            {
+                return;
+            }
+
+            var activeRows = _fileTransferRows.Values
+                .Where(row => row.SubItems.Count > 7 &&
+                    (row.SubItems[7].Text == "Uploading" || row.SubItems[7].Text == "Downloading" || row.SubItems[7].Text == "Paused"))
+                .ToList();
+            _transferPauseButton.Enabled = activeRows.Count > 0;
+            var allPaused = activeRows.Count > 0 && activeRows.All(row => row.SubItems[7].Text == "Paused");
+            var iconAction = allPaused ? "play" : "stop";
+            _transferPauseButton.Text = allPaused ? "Resume" : "Pause";
+            _transferPauseButton.ToolTipText = allPaused ? "Resume all paused file transfers" : "Pause all active file transfers";
+            if (_transferPauseIconAction != iconAction)
+            {
+                _transferPauseButton.Image = ReplaceToolbarIcon(_transferPauseButton.Image, iconAction);
+                _transferPauseIconAction = iconAction;
+            }
+        }
+
+        private static Image ReplaceToolbarIcon(Image oldImage, string action)
+        {
+            if (oldImage != null)
+            {
+                oldImage.Dispose();
+            }
+
+            return CreateToolbarIcon(action);
+        }
+
+        private void transferPause_Click(object sender, EventArgs e)
+        {
+            if (_chatSession == null || _transferPauseButton == null || !_transferPauseButton.Enabled)
+            {
+                return;
+            }
+
+            var pause = _transferPauseButton.Text != "Resume";
+            try
+            {
+                _chatSession.SetFileTransfersPaused(pause);
+                LogActivity(pause ? "Paused active file transfers." : "Resumed paused file transfers.");
+            }
+            catch (Exception exception)
+            {
+                LogActivity("Could not change file-transfer pause state (" + exception.GetType().Name + "): " + exception.Message);
+                MessageBox.Show(this, exception.Message, "Could not pause or resume transfer", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private static string FormatElapsed(TimeSpan elapsed)
+        {
+            var totalHours = (long)Math.Floor(Math.Max(0, elapsed.TotalHours));
+            return string.Format("{0}:{1:D2}:{2:D2}", totalHours, elapsed.Minutes, elapsed.Seconds);
         }
 
         private static string FormatFileSize(long bytes)
@@ -460,7 +758,7 @@ namespace ACQ.Rapid
         private void FileListDoubleClick(object sender, EventArgs e)
         {
             var item = listView_files.SelectedItems.Count == 0 ? null : listView_files.SelectedItems[0];
-            var path = item == null || item.SubItems[5].Text != "Complete" ? null : item.Tag as string;
+            var path = item == null || item.SubItems[7].Text != "Complete" ? null : item.Tag as string;
             if (string.IsNullOrWhiteSpace(path) || !System.IO.File.Exists(path))
             {
                 return;
@@ -610,6 +908,7 @@ namespace ACQ.Rapid
         private void PairingFaulted(Exception exception)
         {
             Interlocked.Exchange(ref _signalingConnected, 0);
+            UpdatePairingButtons();
             LogActivity("Signaling error (" + exception.GetType().Name + ").");
             DisposeWebRtcChatSession();
             SetStatus("Signaling error: " + exception.Message);
@@ -689,20 +988,22 @@ namespace ACQ.Rapid
         private void DisposePairingClient()
         {
             DisposeWebRtcChatSession();
-            if (_pairingClient == null)
-            {
-                return;
-            }
-
-            _pairingClient.MessageReceived -= PairingMessageReceived;
-            _pairingClient.Faulted -= PairingFaulted;
+            var client = _pairingClient;
+            _pairingClient = null;
             if (Interlocked.Exchange(ref _signalingConnected, 0) == 1)
             {
                 LogActivity("Disconnected from signaling locally.");
             }
 
-            _pairingClient.Dispose();
-            _pairingClient = null;
+            UpdatePairingButtons();
+            if (client == null)
+            {
+                return;
+            }
+
+            client.MessageReceived -= PairingMessageReceived;
+            client.Faulted -= PairingFaulted;
+            client.Dispose();
         }
 
         private static string PromptForPairingCode()
@@ -744,6 +1045,11 @@ namespace ACQ.Rapid
             toolStripButton1.Image.Dispose();
             toolStripButton_join.Image.Dispose();
             toolStripButton_copyLog.Image.Dispose();
+            if (_transferPauseButton != null && _transferPauseButton.Image != null)
+            {
+                _transferPauseButton.Image.Dispose();
+            }
+
             base.OnFormClosed(e);
         }
     }

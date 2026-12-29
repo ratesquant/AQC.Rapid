@@ -17,6 +17,8 @@ namespace ACQ.Rapid
         private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private Task _receiveTask;
+        private byte[] _signalKey;
+        private bool _isHost;
 
         public event Action<PairingMessage> MessageReceived;
         public event Action<Exception> Faulted;
@@ -29,6 +31,11 @@ namespace ACQ.Rapid
                 random.GetBytes(bytes);
             }
 
+            return ToBase64Url(bytes);
+        }
+
+        private static string ToBase64Url(byte[] bytes)
+        {
             return Convert.ToBase64String(bytes)
                 .TrimEnd('=')
                 .Replace('+', '-')
@@ -38,6 +45,8 @@ namespace ACQ.Rapid
         public async Task ConnectAsync(string code, bool isHost, CancellationToken cancellationToken)
         {
             var uri = BuildPairingUri(code, isHost);
+            _isHost = isHost;
+            _signalKey = DeriveFromCode(code, "ACQ.Rapid signal authentication v2", 32);
             await _socket.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
             _receiveTask = Task.Run(() => ReceiveMessagesAsync(_cancellation.Token));
         }
@@ -49,7 +58,8 @@ namespace ACQ.Rapid
                 throw new ArgumentOutOfRangeException("type", "Only WebRTC offer, answer, and ICE messages can be sent.");
             }
 
-            var message = new PairingMessage { Type = type, Payload = payload ?? string.Empty };
+            payload = payload ?? string.Empty;
+            var message = new PairingMessage { Type = type, Payload = ComputeSignalTag(type, payload, _isHost) + payload };
             var serializer = new DataContractJsonSerializer(typeof(PairingMessage));
             using (var stream = new MemoryStream())
             {
@@ -78,6 +88,41 @@ namespace ACQ.Rapid
                     _sendLock.Release();
                 }
             }
+        }
+
+        // The signaling server must never learn the pairing code: it only sees a room id derived from the code, and
+        // cannot forge the tags that protect the DTLS fingerprints. The code is 128 random bits, so neither value can
+        // be used to guess it. Both peers must use the same scheme.
+        private static byte[] DeriveFromCode(string code, string purpose, int length)
+        {
+            return HKDF.DeriveKey(HashAlgorithmName.SHA256, Encoding.ASCII.GetBytes(code), length, null, Encoding.ASCII.GetBytes(purpose));
+        }
+
+        // Covers the sender role and message type so that the server cannot reflect or relabel a message.
+        private string ComputeSignalTag(string type, string payload, bool sentByHost)
+        {
+            var content = Encoding.UTF8.GetBytes((sentByHost ? "host" : "join") + "\n" + type + "\n" + payload);
+            return Convert.ToHexString(HMACSHA256.HashData(_signalKey, content));
+        }
+
+        private void VerifySignal(PairingMessage message)
+        {
+            if (message == null || (message.Type != "offer" && message.Type != "answer" && message.Type != "ice"))
+            {
+                return;
+            }
+
+            var tagLength = HMACSHA256.HashSizeInBytes * 2;
+            var signed = message.Payload ?? string.Empty;
+            var payload = signed.Length < tagLength ? string.Empty : signed.Substring(tagLength);
+            var expected = Encoding.UTF8.GetBytes(ComputeSignalTag(message.Type, payload, !_isHost));
+            var actual = Encoding.UTF8.GetBytes(signed.Length < tagLength ? string.Empty : signed.Substring(0, tagLength));
+            if (!CryptographicOperations.FixedTimeEquals(actual, expected))
+            {
+                throw new InvalidDataException("The connection details could not be verified with the pairing code. The pairing server may have altered them; do not continue.");
+            }
+
+            message.Payload = payload;
         }
 
         private static Uri BuildPairingUri(string code, bool isHost)
@@ -113,11 +158,12 @@ namespace ACQ.Rapid
                 throw new InvalidOperationException("The Cloudflare Worker URL must use HTTPS.");
             }
 
+            var roomId = ToBase64Url(DeriveFromCode(code, "ACQ.Rapid room id v2", 16));
             var builder = new UriBuilder(workerUri)
             {
                 Scheme = scheme,
                 Port = workerUri.IsDefaultPort ? -1 : workerUri.Port,
-                Path = workerUri.AbsolutePath.TrimEnd('/') + "/pair/" + Uri.EscapeDataString(code),
+                Path = workerUri.AbsolutePath.TrimEnd('/') + "/pair/" + roomId,
                 Query = "role=" + (isHost ? "host" : "join")
             };
             return builder.Uri;
@@ -164,6 +210,7 @@ namespace ACQ.Rapid
                         message.Position = 0;
                         var serializer = new DataContractJsonSerializer(typeof(PairingMessage));
                         var received = (PairingMessage)serializer.ReadObject(message);
+                        VerifySignal(received);
                         var handler = MessageReceived;
                         if (handler != null)
                         {

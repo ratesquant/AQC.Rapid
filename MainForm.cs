@@ -362,12 +362,22 @@ namespace ACQ.Rapid
             }
             else if (message.Type == "peer-left")
             {
+                if (KeepDirectConnectionWithoutSignaling())
+                {
+                    return;
+                }
+
                 LogActivity("Peer disconnected from signaling.");
                 DisposeWebRtcChatSession();
                 SetStatus("Peer disconnected.");
             }
             else if (message.Type == "closed")
             {
+                if (KeepDirectConnectionWithoutSignaling())
+                {
+                    return;
+                }
+
                 Interlocked.Exchange(ref _signalingConnected, 0);
                 UpdatePairingButtons();
                 LogActivity("Signaling connection closed by the server or peer.");
@@ -393,6 +403,40 @@ namespace ACQ.Rapid
                     SetStatus("WebRTC negotiation failed: " + exception.Message);
                 }
             }
+        }
+
+        // Signaling is only needed to connect, and the Worker closes it after 15 idle minutes. Once the direct
+        // connection is open, its own state decides when the session ends (see ChatSessionConnectionEnded).
+        private bool KeepDirectConnectionWithoutSignaling()
+        {
+            var session = _chatSession;
+            if (session == null || !session.IsDirectConnectionOpen)
+            {
+                return false;
+            }
+
+            LogActivity("Signaling ended; the direct connection stays open.");
+            return true;
+        }
+
+        private void ChatSessionConnectionEnded(WebRtcChatSession session)
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated)
+            {
+                return;
+            }
+
+            BeginInvoke(new Action(() =>
+            {
+                if (!ReferenceEquals(_chatSession, session))
+                {
+                    return;
+                }
+
+                LogActivity("The direct connection to the peer ended.");
+                DisposePairingClient();
+                SetStatus("Peer disconnected.");
+            }));
         }
 
         private void StartWebRtcChat(bool isOfferer)
@@ -421,6 +465,7 @@ namespace ACQ.Rapid
 
             session.ChatMessageReceived += ChatMessageReceived;
             session.ChatAvailabilityChanged += ChatAvailabilityChanged;
+            session.ConnectionEnded += () => ChatSessionConnectionEnded(session);
             session.StatusChanged += ChatSessionStatusChanged;
             session.Faulted += ChatSessionFaulted;
             session.IncomingFileOffered += IncomingFileOffered;
@@ -907,6 +952,11 @@ namespace ACQ.Rapid
 
         private void PairingFaulted(Exception exception)
         {
+            if (KeepDirectConnectionWithoutSignaling())
+            {
+                return;
+            }
+
             Interlocked.Exchange(ref _signalingConnected, 0);
             UpdatePairingButtons();
             LogActivity("Signaling error (" + exception.GetType().Name + ").");

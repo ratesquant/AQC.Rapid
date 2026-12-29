@@ -57,11 +57,11 @@ Run `ACQ.Rapid.exe` from the publish directory. Keep the executable and its acco
 9. Choose an upload limit from the toolbar. The selected limit applies only to files sent from that computer; it does not limit incoming downloads. **0 - Unlimited** disables pacing. You can change the selection while a file is uploading.
 
 Either connected peer can send files.
-Pairing codes are bearer secrets: anyone who obtains a valid code may attempt to join its session. Do not post or send a code in a public channel. Both computers should run a build that supports pause/resume.
+Pairing codes are bearer secrets: anyone who obtains a valid code may attempt to join its session. Do not post or send a code in a public channel. Both computers must run the same version: builds from before signed pairing cannot pair with newer ones.
 
 ## Signaling Worker configuration
 
-The Worker is only used to rendezvous and exchange WebRTC offer, answer, and ICE messages. It does not carry file data. The project currently points to the deployed Worker at `https://acq-rapid-pairing.acqrapid.workers.dev` in `App.config`.
+The Worker is only used to rendezvous and exchange WebRTC offer, answer, and ICE messages. It does not carry file data. It closes a pairing after 15 minutes without signaling; a direct connection that is already open continues without it. The project currently points to the deployed Worker at `https://acq-rapid-pairing.acqrapid.workers.dev` in `App.config`.
 
 If you operate your own Worker, update the `CloudflareWorkerUrl` value in `App.config` to its HTTPS origin, then rebuild or publish the app. Do not add a pairing path, query string, or pairing code to this setting. The Worker implementation and deployment configuration are in [`cloudflare/`](cloudflare/).
 
@@ -83,7 +83,7 @@ The Log tab reports the selected ICE candidate type and protocol. A `host` path 
 ## Security
 
 - **Encryption in transit:** WebRTC data channels use DTLS encryption. The current implementation sends files and chat over the WebRTC data channel, not through the signaling Worker.
-- **Pairing and identity:** The pairing code is a randomly generated 128-bit bearer secret, but the app does not provide an independent peer identity or out-of-band fingerprint verification. The signaling service is trusted to coordinate the session. Share the code only with the intended person through a private channel.
+- **Pairing and identity:** The pairing code is a randomly generated 128-bit bearer secret, and it is never sent to the signaling service, which sees only a room ID derived from it. Every offer, answer, and ICE message is authenticated with a key derived from the code, so the service cannot replace the DTLS fingerprints to intercept a session; the app refuses to connect if they were altered. The app does not otherwise establish who the peer is: anyone who has the code can join, so share it only with the intended person through a private channel.
 - **File integrity:** SHA-256 detects accidental file corruption. It is not a digital signature and does not prove a sender's identity or make an untrusted file safe to open.
 - **Device security:** Encryption in transit does not protect data on a compromised computer, in Downloads, or from someone with access to either computer. Review files with appropriate security tools before opening them.
 - **Sensitive information:** Do not rely on this early-stage application as a substitute for an audited, identity-verified secure file-transfer system for highly sensitive financial, tax, health, or regulated information.

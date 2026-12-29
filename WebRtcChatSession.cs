@@ -28,6 +28,8 @@ namespace ACQ.Rapid
         private const int FileChunkSize = FilePacketMaximumSize - FileChunkHeaderSize;
         private const int FileStreamBufferSize = 1024 * 1024;
         private const string FileControlPrefix = "ACQ_RAPID_FILE_V1:";
+        private static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(500);
+        private static readonly TimeSpan AcknowledgementInterval = TimeSpan.FromMilliseconds(ConnectionParameters.AcknowledgementIntervalMilliseconds);
         private readonly object _candidateLock = new object();
         private readonly object _transferLock = new object();
         private readonly object _dataChannelSendLock = new object();
@@ -36,6 +38,7 @@ namespace ACQ.Rapid
         private int _performanceLoggingEnabled;
         private int _uploadSpeedLimitMbps;
         private int _dataChannelOpened;
+        private int _connectionEnded;
         private bool _remoteDescriptionSet;
         private IRtcDataChannel _dataChannel;
         private OutgoingFileTransfer _outgoingTransfer;
@@ -44,11 +47,22 @@ namespace ACQ.Rapid
 
         public event Action<string> ChatMessageReceived;
         public event Action<bool> ChatAvailabilityChanged;
+        public event Action ConnectionEnded;
         public event Action<string> StatusChanged;
         public event Action<Exception> Faulted;
         public event EventHandler<IncomingFileOfferEventArgs> IncomingFileOffered;
         public event EventHandler<FileTransferProgressEventArgs> FileTransferProgressChanged;
         public event Action<string> PerformanceDiagnostic;
+
+        static WebRtcChatSession()
+        {
+            // Applies to peer connections created afterwards; zero keeps the library default.
+            RtcTools.SetSctpSettings(new rtcSctpSettings
+            {
+                recvBufferSize = ConnectionParameters.SctpBufferBytes,
+                sendBufferSize = ConnectionParameters.SctpBufferBytes
+            });
+        }
 
         public WebRtcChatSession(PairingClient pairingClient, bool isOfferer)
         {
@@ -57,7 +71,8 @@ namespace ACQ.Rapid
 
             var configuration = new RtcPeerConfiguration
             {
-                IceServers = new List<string> { "stun:stun.l.google.com:19302" }
+                IceServers = new List<string> { "stun:stun.l.google.com:19302" },
+                Mtu = ConnectionParameters.Mtu
             };
             _peerConnection = new RtcPeerConnection(configuration);
             _peerConnection.OnLocalDescriptionSafe += OnLocalDescriptionCreated;
@@ -65,6 +80,15 @@ namespace ACQ.Rapid
             _peerConnection.OnDataChannel += OnRemoteDataChannelCreated;
             _peerConnection.OnConnectionStateChange += OnConnectionStateChanged;
             _peerConnection.OnIceStateChange += OnIceConnectionStateChanged;
+        }
+
+        public bool IsDirectConnectionOpen
+        {
+            get
+            {
+                var dataChannel = _dataChannel;
+                return !_disposed && dataChannel != null && dataChannel.IsOpen;
+            }
         }
 
         public void SetPerformanceLogging(bool enabled)
@@ -349,6 +373,7 @@ namespace ACQ.Rapid
         {
             ChatAvailabilityChanged?.Invoke(false);
             RaiseStatus("libdatachannel chat data channel closed.");
+            RaiseConnectionEnded();
         }
 
         private void OnDataChannelError(IRtcDataChannel dataChannel, string error)
@@ -433,6 +458,20 @@ namespace ACQ.Rapid
             else if (state == rtcState.RTC_FAILED || state == rtcState.RTC_DISCONNECTED || state == rtcState.RTC_CLOSED)
             {
                 ChatAvailabilityChanged?.Invoke(false);
+                if (state != rtcState.RTC_DISCONNECTED)
+                {
+                    RaiseConnectionEnded();
+                }
+            }
+        }
+
+        // Raised once, and only for a connection that had opened. Runs on a native callback thread, so
+        // handlers must not dispose the session synchronously.
+        private void RaiseConnectionEnded()
+        {
+            if (!_disposed && Volatile.Read(ref _dataChannelOpened) == 1 && Interlocked.Exchange(ref _connectionEnded, 1) == 0)
+            {
+                ConnectionEnded?.Invoke();
             }
         }
 
@@ -1085,6 +1124,13 @@ namespace ACQ.Rapid
 
                 Interlocked.Exchange(ref transfer.AcknowledgedBytes, message.Transferred);
                 transfer.ReportedSpeed = message.Speed;
+                if (transfer.LastProgressRaised.IsRunning && transfer.LastProgressRaised.Elapsed < ProgressInterval &&
+                    message.Transferred != transfer.TotalBytes)
+                {
+                    return;
+                }
+
+                transfer.LastProgressRaised.Restart();
                 RaiseFileProgress(transfer.Id, transfer.FileName, true, message.Transferred, transfer.TotalBytes,
                     message.Speed, Volatile.Read(ref transfer.IsPaused) == 1 ? "Paused" : "Uploading", transfer.SourcePath);
             }
@@ -1147,7 +1193,9 @@ namespace ACQ.Rapid
 
             transfer.ReceivedBytes += count;
             transfer.NextSequence++;
-            if (transfer.Timer.Elapsed - transfer.LastProgress >= TimeSpan.FromMilliseconds(500) || transfer.ReceivedBytes == transfer.TotalBytes)
+            var isLastChunk = transfer.ReceivedBytes == transfer.TotalBytes;
+            var reportProgress = transfer.Timer.Elapsed - transfer.LastProgress >= ProgressInterval || isLastChunk;
+            if (reportProgress)
             {
                 var elapsed = transfer.Timer.Elapsed - transfer.LastProgress;
                 var bytesSinceProgress = transfer.ReceivedBytes - transfer.LastProgressBytes;
@@ -1170,16 +1218,26 @@ namespace ACQ.Rapid
                     transfer.WriteTicks = 0;
                     transfer.HashTicks = 0;
                 }
+            }
 
+            if (isLastChunk || transfer.ReceivedBytes - transfer.LastAcknowledgedBytes >= ConnectionParameters.AcknowledgementIntervalBytes ||
+                transfer.Timer.Elapsed - transfer.LastAcknowledgement >= AcknowledgementInterval)
+            {
+                transfer.LastAcknowledgement = transfer.Timer.Elapsed;
+                transfer.LastAcknowledgedBytes = transfer.ReceivedBytes;
                 SendFileControl(new FileTransferMessage
                 {
                     Type = "file-progress",
                     Id = transfer.Id,
                     Transferred = transfer.ReceivedBytes,
-                    Speed = speed
+                    Speed = transfer.ReportedSpeed
                 });
+            }
+
+            if (reportProgress)
+            {
                 RaiseFileProgress(transfer.Id, transfer.FileName, false, transfer.ReceivedBytes, transfer.TotalBytes,
-                    speed, Volatile.Read(ref transfer.IsPaused) == 1 ? "Paused" : "Downloading", transfer.LocalPath);
+                    transfer.ReportedSpeed, Volatile.Read(ref transfer.IsPaused) == 1 ? "Paused" : "Downloading", transfer.LocalPath);
             }
         }
 
@@ -1458,6 +1516,7 @@ namespace ACQ.Rapid
             public long LastPerformanceBytes;
             public double ReportedSpeed;
             public Stopwatch ActiveTimer = new Stopwatch();
+            public Stopwatch LastProgressRaised = new Stopwatch();
             public bool Rejected;
             public int Started;
             public int IsPaused;
@@ -1495,6 +1554,8 @@ namespace ACQ.Rapid
             public object StateLock = new object();
             public TimeSpan LastProgress;
             public long LastProgressBytes;
+            public TimeSpan LastAcknowledgement;
+            public long LastAcknowledgedBytes;
             public double ReportedSpeed;
             public long WriteTicks;
             public long HashTicks;

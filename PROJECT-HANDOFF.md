@@ -53,7 +53,7 @@ A Cloudflare account is required for the person who deploys/owns the Worker, but
 1. Install Node.js LTS if it is not already installed. Open PowerShell and verify `node --version` works. On Windows, PowerShell may block the `npm.ps1` script due to its execution policy; use `npm.cmd --version` and `npx.cmd` for the commands below rather than weakening the machine's script policy.
 2. Sign up for or sign in to your Cloudflare account in a browser.
 3. In PowerShell, run `npx.cmd wrangler@latest login` and approve the authorization in the browser. Confirm with `npx.cmd wrangler@latest whoami`.
-4. From the repository, run `cd D:\\Github\\AQC.Rapid\\cloudflare`.
+4. From the repository, run `cd D:\\Github\\ACQ.Rapid\\cloudflare`.
 5. Deploy the Worker and Durable Object by running `npx.cmd wrangler@latest deploy`. Wrangler reads `wrangler.toml` in this directory. Follow any prompts to enable the `workers.dev` subdomain.
 6. Copy the HTTPS URL printed by Wrangler. The deployed Worker URL for this project is `https://acq-rapid-pairing.acqrapid.workers.dev`.
 7. The repository's `App.config` is now set to that URL in `CloudflareWorkerUrl`. If the Worker URL changes, update it there and rebuild the app. Keep it as the HTTPS origin only—do not append `/pair`, a code, or a query string.

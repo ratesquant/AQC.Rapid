@@ -1,6 +1,6 @@
 # ACQ.Rapid
 
-**ACQ.Rapid 1.0** is a lightweight Windows desktop application for sending files and chat messages directly between two computers. A Cloudflare Worker is used for pairing and WebRTC signaling; file and chat data travel over a WebRTC data channel between the peers.
+**ACQ.Rapid 1.1** is a lightweight Windows desktop application for sending files and chat messages directly between two computers. A Cloudflare Worker is used for pairing and WebRTC signaling; file and chat data travel over a WebRTC data channel between the peers.
 
 > **Security note:** WebRTC encrypts data-channel traffic in transit with DTLS. This does not by itself verify the other person's identity or protect files on either computer. Treat the pairing code as a secret and only connect with someone you trust. See [Security](#security) before transferring sensitive documents.
 
@@ -92,6 +92,16 @@ The Log tab reports the selected ICE candidate type and protocol. A `host` path 
 
 The application has completed successful local two-instance transfer tests, including a 148 MB transfer at approximately 15 MiB/s with SHA-256 verification. Local results do not establish expected performance or connectivity between computers on different networks. Test both directions on the networks you intend to use before relying on the application.
 
-## Third-party components and license
+## License
 
-The application depends on `DataChannelDotnet` 1.3.1 and native libdatachannel/OpenSSL components. Review the package and bundled native-component licenses and notices before redistribution. This repository does not currently declare a project-wide license; no license should be inferred for the application source from its dependencies.
+ACQ.Rapid is released under the [MIT License](LICENSE).
+
+It uses third-party components that keep their own licenses:
+
+- `DataChannelDotnet` 1.3.1: MIT
+- libdatachannel and libjuice: Mozilla Public License 2.0
+- OpenSSL: Apache License 2.0
+- usrsctp and libSRTP: BSD 3-Clause
+- plog: MIT
+
+The release download includes their notices in `THIRD-PARTY-NOTICES.txt`. Include that file and `LICENSE.txt` if you redistribute the app.
